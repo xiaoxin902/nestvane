@@ -146,7 +146,7 @@ jobs:
           curl --fail --location --silent --show-error 'https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64' -o ldid
           echo 'd7d8c8b06ec913b2778e3e2e0306b5383e83fafe994a3f8acf25f4a525e2a9e9  ldid' | sha256sum --check --status
           chmod 700 ldid
-          ./ldid --version >/dev/null 2>&1 || { echo 'Downloaded ldid did not execute successfully' >&2; exit 1; }
+          ./ldid || { echo 'Downloaded ldid did not execute successfully' >&2; exit 1; }
           export IPA_PATH RELEASE_TAG RELEASE_SLUG
           python3 - <<'PY'
           import os, plistlib, stat, subprocess, sys, zipfile
