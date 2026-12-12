@@ -1,0 +1,253 @@
+name: Build signed TIPA from upstream IPA
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: Rebuild and replace the TIPA asset for an existing release
+        required: false
+        type: boolean
+        default: false
+      target_tag:
+        description: Optional upstream release tag (defaults to latest)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-tipa-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve upstream release and IPA asset
+        id: upstream
+        env:
+          TARGET_TAG: ${{ inputs.target_tag || '' }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, urllib.parse
+
+          def request_json(endpoint):
+              result = subprocess.run(["gh", "api", "--include", endpoint], text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              match = re.search(r"HTTP/\S+\s+(\d{3})", result.stdout)
+              status = int(match.group(1)) if match else None
+              parts = re.split(r"\r?\n\r?\n", result.stdout, maxsplit=1)
+              body = parts[1] if len(parts) == 2 else ""
+              if result.returncode:
+                  if status == 404:
+                      return None
+                  sys.exit("Upstream API failed (not a 404): " + (result.stderr.strip() or (f"HTTP {status}" if status else "missing HTTP status")))
+              try:
+                  return json.loads(body)
+              except Exception as exc:
+                  sys.exit(f"Invalid upstream API JSON: {exc}")
+
+          requested = os.environ.get("TARGET_TAG", "")
+          if requested:
+              release = request_json("repos/atomsprout/nestvane/releases/tags/" + urllib.parse.quote(requested, safe=""))
+              if release is None:
+                  sys.exit("Requested upstream release tag does not exist (404)")
+          else:
+              release = request_json("repos/atomsprout/nestvane/releases/latest")
+              if release is None:
+                  sys.exit("Upstream has no latest release (404)")
+          tag = release.get("tag_name")
+          if not isinstance(tag, str) or not tag or tag.startswith("-") or not all(c.isalnum() or c in "._-" for c in tag):
+              sys.exit("Upstream release has an invalid or unsafe tag")
+          assets = [a for a in release.get("assets", []) if isinstance(a.get("name"), str) and a["name"].lower().endswith(".ipa")]
+          if len(assets) != 1:
+              sys.exit(f"Expected exactly one upstream IPA asset, found {len(assets)}")
+          asset_url = assets[0].get("url")
+          from urllib.parse import urlsplit
+          parsed_asset_url = urlsplit(asset_url) if isinstance(asset_url, str) else None
+          if (parsed_asset_url is None or parsed_asset_url.scheme != "https" or parsed_asset_url.hostname != "api.github.com"
+                  or parsed_asset_url.username or parsed_asset_url.password or parsed_asset_url.query or parsed_asset_url.fragment
+                  or not parsed_asset_url.path.startswith("/repos/atomsprout/nestvane/")
+                  or "\n" in asset_url or "\r" in asset_url):
+              sys.exit("Unexpected upstream IPA asset API URL")
+          name = assets[0]["name"]
+          if name in (".", "..") or any(c in name for c in ("/", "\\", "\n", "\r")):
+              sys.exit("Unsafe upstream IPA asset name")
+          slug = urllib.parse.quote(tag, safe="-._~")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\nslug={slug}\nasset_url={asset_url}\n")
+          PY
+
+      - name: Skip if fork Release already exists
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.upstream.outputs.tag }}
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, urllib.parse
+          endpoint = "repos/" + os.environ["GH_REPO"] + "/releases/tags/" + urllib.parse.quote(os.environ["RELEASE_TAG"], safe="")
+          result = subprocess.run(["gh", "api", "--include", endpoint], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          match = re.search(r"HTTP/\S+\s+(\d{3})", result.stdout)
+          status = int(match.group(1)) if match else None
+          parts = re.split(r"\r?\n\r?\n", result.stdout, maxsplit=1)
+          body = parts[1] if len(parts) == 2 else ""
+          if result.returncode and status != 404:
+              sys.exit("Fork Release lookup failed (not a 404): " + (result.stderr.strip() or (f"HTTP {status}" if status else "missing HTTP status")))
+          exists = not result.returncode
+          skip = exists and os.environ["FORCE_BUILD"].lower() != "true"
+          print("Fork Release exists; skipping before IPA download." if skip else "No existing Release, or force_build=true.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("skip=" + ("true" if skip else "false") + "\n")
+          PY
+
+      - name: Download upstream IPA
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_URL: ${{ steps.upstream.outputs.asset_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess, sys
+          path = os.path.join(os.environ["RUNNER_TEMP"], "nestvane-upstream.ipa")
+          with open(path, "wb") as output:
+              subprocess.run(["gh", "api", os.environ["ASSET_URL"], "-H", "Accept: application/octet-stream"], check=True, stdout=output)
+          if os.path.getsize(path) == 0:
+              sys.exit("Downloaded IPA is empty")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              out.write("IPA_PATH=" + path + "\n")
+          PY
+
+      - name: Sign executable and build TIPA
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          IPA_PATH: ${{ runner.temp }}/nestvane-upstream.ipa
+          RELEASE_TAG: ${{ steps.upstream.outputs.tag }}
+          RELEASE_SLUG: ${{ steps.upstream.outputs.slug }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "${tmp:?}"' EXIT
+          cd "$tmp"
+          curl --fail --location --silent --show-error 'https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64' -o ldid
+          echo 'd7d8c8b06ec913b2778e3e2e0306b5383e83fafe994a3f8acf25f4a525e2a9e9  ldid' | sha256sum --check --status
+          chmod 700 ldid
+          ./ldid --version >/dev/null 2>&1 || { echo 'Downloaded ldid did not execute successfully' >&2; exit 1; }
+          export IPA_PATH RELEASE_TAG RELEASE_SLUG
+          python3 - <<'PY'
+          import os, plistlib, stat, subprocess, sys, zipfile
+          from pathlib import PurePosixPath
+          ipa = os.environ["IPA_PATH"]
+          entry = "Payload/Nestvane.app/nestvane-native"
+          plist_name = "Payload/Nestvane.app/Info.plist"
+          with zipfile.ZipFile(ipa) as z:
+              infos = z.infolist()
+              names = [i.filename for i in infos]
+              if len(names) != len(set(names)):
+                  sys.exit("IPA contains duplicate ZIP paths")
+              if names.count(plist_name) != 1 or names.count(entry) != 1:
+                  sys.exit("Expected exactly one app Info.plist and main executable")
+              if plistlib.loads(z.read(plist_name)).get("CFBundleExecutable") != "nestvane-native":
+                  sys.exit("CFBundleExecutable does not identify the expected main executable")
+              if PurePosixPath(entry).suffix.lower() in (".elf", ".dylib"):
+                  sys.exit("Refusing to sign an ELF or dylib")
+              if z.getinfo(entry).file_size > 1_500_000_000:
+                  sys.exit("Main executable exceeds the archive safety limit")
+              binary = z.read(entry)
+              comment = z.comment
+          magics = (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+          if len(binary) < 4 or binary[:4] not in magics:
+              sys.exit("Main executable does not have a recognized Mach-O magic")
+          executable = "nestvane-native"
+          with open(executable, "wb") as f:
+              f.write(binary)
+          os.chmod(executable, os.stat(executable).st_mode | stat.S_IXUSR)
+          entitlements = {
+              "com.apple.developer.kernel.extended-virtual-addressing": True,
+              "com.apple.developer.kernel.increased-memory-limit": True,
+              "get-task-allow": True,
+          }
+          with open("entitlements.plist", "wb") as f:
+              plistlib.dump(entitlements, f, fmt=plistlib.FMT_XML, sort_keys=True)
+          subprocess.run(["./ldid", "-Sentitlements.plist", executable], check=True)
+          raw = subprocess.run(["./ldid", "-e", executable], check=True, stdout=subprocess.PIPE).stdout
+          try:
+              actual = plistlib.loads(raw)
+          except Exception as exc:
+              sys.exit(f"Could not parse signed entitlements: {exc}")
+          if actual != entitlements:
+              sys.exit("Signed entitlements do not exactly match the required three booleans")
+          tipa_name = "Nestvane-" + os.environ["RELEASE_SLUG"] + ".tipa"
+          replacement_path = os.path.join("replacement", entry)
+          os.makedirs(os.path.dirname(replacement_path), exist_ok=True)
+          with open(executable, "rb") as src, open(replacement_path, "wb") as dst:
+              dst.write(src.read())
+          os.chmod(replacement_path, 0o755)
+          tipa_path = os.path.join(os.environ["RUNNER_TEMP"], tipa_name)
+          subprocess.run(["cp", "--", ipa, tipa_path], check=True)
+          subprocess.run(["zip", "-q", "-d", tipa_path, entry], check=True)
+          subprocess.run(["zip", "-q", "-X", tipa_path, entry], check=True, cwd="replacement")
+          with open(replacement_path, "rb") as f:
+              signed = f.read()
+          with zipfile.ZipFile(tipa_path) as final:
+              found = [i for i in final.infolist() if i.filename == entry]
+              if len(found) != 1 or final.read(entry) != signed:
+                  sys.exit("Final TIPA does not contain exactly the signed main executable")
+              if final.comment != comment:
+                  sys.exit("IPA archive comment changed unexpectedly")
+          if os.path.getsize(tipa_path) >= 2_000_000_000:
+              sys.exit("TIPA must remain strictly below the GitHub 2 GB file limit")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              out.write("TIPA_PATH=" + tipa_path + "\nTIPA_NAME=" + tipa_name + "\n")
+          PY
+
+      - name: Create or update fork Release asset
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.upstream.outputs.tag }}
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, urllib.parse
+          repo, tag = os.environ["GH_REPO"], os.environ["RELEASE_TAG"]
+          endpoint = "repos/" + repo + "/releases/tags/" + urllib.parse.quote(tag, safe="")
+          result = subprocess.run(["gh", "api", "--include", endpoint], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          match = re.search(r"HTTP/\S+\s+(\d{3})", result.stdout)
+          status = int(match.group(1)) if match else None
+          parts = re.split(r"\r?\n\r?\n", result.stdout, maxsplit=1)
+          body = parts[1] if len(parts) == 2 else ""
+          if result.returncode and status != 404:
+              sys.exit("Fork Release lookup failed (not a 404): " + (result.stderr.strip() or (f"HTTP {status}" if status else "missing HTTP status")))
+          release = None if result.returncode else json.loads(body)
+          if release is None:
+              notes = "Signed main executable from upstream: https://github.com/atomsprout/nestvane/releases/tag/" + urllib.parse.quote(tag, safe="")
+              subprocess.run(["gh", "release", "create", "--repo", repo, tag, os.environ["TIPA_PATH"], "--title", "Nestvane " + tag, "--notes", notes], check=True)
+          else:
+              name = os.environ["TIPA_NAME"]
+              exists = any(a.get("name") == name for a in release.get("assets", []))
+              force = os.environ["FORCE_BUILD"].lower() == "true"
+              if exists and not force:
+                  sys.exit("TIPA asset appeared after preflight; refusing overwrite without force_build=true")
+              command = ["gh", "release", "upload", "--repo", repo, tag, os.environ["TIPA_PATH"]]
+              if exists and force:
+                  command.append("--clobber")
+              subprocess.run(command, check=True)
+          PY
